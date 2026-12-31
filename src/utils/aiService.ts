@@ -1,5 +1,8 @@
 import type { AiConfig } from '@/types'
 import { isTauriRuntime } from '@/utils/notesStorage'
+import { invoke } from '@tauri-apps/api/core'
+import { appCacheDir, join } from '@tauri-apps/api/path'
+import { mkdir, remove, writeFile } from '@tauri-apps/plugin-fs'
 
 export interface AiChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -26,6 +29,12 @@ const TRANSCRIPT_CONTEXT_LIMIT = 80000
 const QIANWEN_HOST_CORRECTIONS: Record<string, string> = {
   'maas.qianwenai.com': 'maas.qianwenaiapi.com',
   'token-plan.maas.qianwenai.com': 'token-plan.maas.qianwenaiapi.com',
+}
+
+interface NativeAiResponse {
+  status: number
+  statusText: string
+  body: string
 }
 
 export class AiServiceError extends Error {
@@ -169,41 +178,53 @@ async function executeRequest(
 ): Promise<unknown> {
   const baseUrl = assertCapability(config, capability)
   const url = endpointUrl(baseUrl, endpoint)
-  const controller = new AbortController()
-  const timeout = window.setTimeout(() => controller.abort(), timeoutFor(config))
+  const timeoutMs = timeoutFor(config)
   const headers = new Headers(init.headers)
   headers.set('Accept', 'application/json')
   if (config.apiKey.trim()) headers.set('Authorization', `Bearer ${config.apiKey.trim()}`)
 
-  let response: Response
+  let status = 0
+  let statusText = ''
+  let rawBody = ''
+  let controller: AbortController | null = null
+  let timeout: number | null = null
+
   try {
-    const fetchImpl = isTauriRuntime()
-      ? (await import('@tauri-apps/plugin-http')).fetch
-      : window.fetch.bind(window)
-    response = await fetchImpl(url, {
-      ...init,
-      headers,
-      signal: controller.signal,
-      connectTimeout: timeoutFor(config),
-    } as RequestInit & { connectTimeout?: number })
-  } catch (error) {
-    if (controller.signal.aborted) {
-      throw new AiServiceError(`AI 请求超时（${Math.round(timeoutFor(config) / 1000)} 秒），请检查网络或供应商状态`)
+    if (isTauriRuntime()) {
+      const response = capability === 'transcription'
+        ? await requestTranscriptionInDesktop(config, url, headers, init, timeoutMs)
+        : await requestInDesktop(url, headers, init, timeoutMs)
+      status = response.status
+      statusText = response.statusText
+      rawBody = response.body
+    } else {
+      controller = new AbortController()
+      timeout = window.setTimeout(() => controller?.abort(), timeoutMs)
+      const response = await window.fetch(url, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      })
+      status = response.status
+      statusText = response.statusText
+      try {
+        rawBody = await response.text()
+      } catch {
+        rawBody = ''
+      }
     }
+  } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
+    if (controller?.signal.aborted || reason.includes('AI_TIMEOUT')) {
+      throw new AiServiceError(`AI 请求超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络或供应商状态`)
+    }
     if (reason.includes('missing client-config header')) {
       throw new AiServiceError('桌面端网络组件版本不匹配，请安装最新版本后重试')
     }
-    throw new AiServiceError(`无法连接 AI 服务：${sanitizeDetail(reason, config)}`)
+    const detail = reason.replace(/^AI_[A-Z_]+:\s*/, '')
+    throw new AiServiceError(`无法连接 AI 服务：${sanitizeDetail(detail, config)}`)
   } finally {
-    window.clearTimeout(timeout)
-  }
-
-  let rawBody = ''
-  try {
-    rawBody = await response.text()
-  } catch {
-    rawBody = ''
+    if (timeout !== null) window.clearTimeout(timeout)
   }
 
   let payload: unknown = null
@@ -215,19 +236,82 @@ async function executeRequest(
     }
   }
 
-  if (!response.ok) {
+  if (status < 200 || status >= 300) {
     const detail = sanitizeDetail(
-      extractErrorMessage(payload) || rawBody || response.statusText,
+      extractErrorMessage(payload) || rawBody || statusText,
       config,
     )
       || '未知错误'
-    throw new AiServiceError(`AI 服务返回 ${response.status}：${detail}`)
+    throw new AiServiceError(`AI 服务返回 ${status}：${detail}`)
   }
 
   if (payload === null) {
     throw new AiServiceError('AI 服务返回了无法解析的数据')
   }
   return payload
+}
+
+async function requestInDesktop(
+  url: string,
+  headers: Headers,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<NativeAiResponse> {
+  if (typeof init.body !== 'string' && init.body != null) {
+    throw new Error('AI_HTTP: 不支持的请求体类型')
+  }
+  return invoke<NativeAiResponse>('ai_http_request', {
+    request: {
+      url,
+      method: init.method || 'GET',
+      headers: Array.from(headers.entries()),
+      body: typeof init.body === 'string' ? init.body : null,
+      timeoutMs,
+    },
+  })
+}
+
+async function requestTranscriptionInDesktop(
+  config: AiConfig,
+  url: string,
+  headers: Headers,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<NativeAiResponse> {
+  if (!(init.body instanceof FormData)) {
+    throw new Error('AI_HTTP: 录音转写请求缺少表单数据')
+  }
+  const audio = init.body.get('file')
+  if (!(audio instanceof Blob)) {
+    throw new Error('AI_HTTP: 录音转写请求缺少音频文件')
+  }
+
+  const extension = audioExtension(audio.type)
+  const cacheDir = await appCacheDir()
+  await mkdir(cacheDir, { recursive: true }).catch(() => undefined)
+  const filePath = await join(
+    cacheDir,
+    `dunote-ai-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${extension}`,
+  )
+  await writeFile(filePath, new Uint8Array(await audio.arrayBuffer()))
+
+  try {
+    return await invoke<NativeAiResponse>('ai_transcribe_request', {
+      request: {
+        url,
+        headers: Array.from(headers.entries()),
+        filePath,
+        fileName: `meeting-${Date.now()}.${extension}`,
+        mimeType: audio.type || `audio/${extension}`,
+        model: config.transcriptionModel.trim(),
+        language: 'zh',
+        responseFormat: 'json',
+        timeoutMs,
+      },
+    })
+  } finally {
+    await remove(filePath).catch(() => undefined)
+  }
 }
 
 function extractTextValue(value: unknown): string {
